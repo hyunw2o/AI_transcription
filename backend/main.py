@@ -507,6 +507,13 @@ WHISPER_SILENCE_MIN_SECONDS = max(
     0.15,
     min(2.0, float(os.getenv("WHISPER_SILENCE_MIN_SECONDS", "0.45"))),
 )
+# A chunk whose loudest sample stays at or below this level holds no audible speech
+# (digital silence is about -91 dBFS; even whispered speech peaks far above -60).
+# Such chunks skip ASR, which otherwise answers silence with a glossary keyword.
+WHISPER_NO_SPEECH_PEAK_DB = max(
+    -90.0,
+    min(-50.0, float(os.getenv("WHISPER_NO_SPEECH_PEAK_DB", "-60"))),
+)
 WHISPER_COVERAGE_TOLERANCE_SECONDS = max(
     0.01,
     min(0.1, float(os.getenv("WHISPER_COVERAGE_TOLERANCE_SECONDS", "0.1"))),
@@ -6196,6 +6203,37 @@ def _detect_silence_intervals(
     return intervals
 
 
+def _measure_peak_volume_db(audio_path: str) -> float | None:
+    """Loudest sample of a file in dBFS, or None when it cannot be measured."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+    try:
+        completed = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-nostats", "-i", audio_path, "-af", "volumedetect", "-f", "null", "-"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=False,
+            text=True,
+            timeout=FFMPEG_PROCESS_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        print(f"Peak volume measurement failed ({type(exc).__name__}); sending the chunk to ASR.")
+        return None
+    if completed.returncode != 0:
+        return None
+    match = re.search(r"max_volume:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dB", completed.stderr or "")
+    if not match:
+        return None
+    return float(match.group(1))
+
+
+def _is_silent_audio(audio_path: str) -> bool:
+    """True only when the file is measurably silent; unknown counts as not silent."""
+    peak_db = _measure_peak_volume_db(audio_path)
+    return peak_db is not None and peak_db <= WHISPER_NO_SPEECH_PEAK_DB
+
+
 def _chunk_manifest(chunks: list[dict], status: str | None = None) -> list[dict]:
     manifest: list[dict] = []
     for chunk in chunks:
@@ -6940,6 +6978,24 @@ def whisper_transcribe(
         if task_id:
             _touch_task_runtime_state(task_id)
 
+        no_speech_result = {
+            "text": "",
+            "no_speech": True,
+            "model": "",
+            "timestamp_segments": [],
+            "needs_review": False,
+            "chunk_index": chunk_index,
+        }
+        if _is_silent_audio(chunk_path):
+            # ASR answers pure silence with invented text (often a glossary keyword such
+            # as "OURS."), so a chunk with no audible sample is never sent at all.
+            print(
+                f"  Chunk {chunk_index+1}/{len(chunks)}: peak at or below "
+                f"{WHISPER_NO_SPEECH_PEAK_DB:.0f} dBFS (duration={chunk_duration_sec:.1f}s); "
+                "kept empty without ASR."
+            )
+            return chunk_index, no_speech_result
+
         best_result: dict = {}
         last_error: Exception | None = None
         only_empty_failures = True
@@ -7006,14 +7062,7 @@ def whisper_transcribe(
                 f"  Chunk {chunk_index+1}/{len(chunks)}: no speech recognized after "
                 f"{WHISPER_CHUNK_MAX_RETRIES} attempts (duration={chunk_duration_sec:.1f}s); kept empty."
             )
-            return chunk_index, {
-                "text": "",
-                "no_speech": True,
-                "model": "",
-                "timestamp_segments": [],
-                "needs_review": False,
-                "chunk_index": chunk_index,
-            }
+            return chunk_index, no_speech_result
         if not best_text and last_error:
             raise RuntimeError(
                 f"Whisper chunk {chunk_index+1}/{len(chunks)} failed after {WHISPER_CHUNK_MAX_RETRIES} attempts: {last_error}"

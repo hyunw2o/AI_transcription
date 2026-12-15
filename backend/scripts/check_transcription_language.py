@@ -4,7 +4,9 @@
 import asyncio
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,7 +17,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from transcription_language import (
-    TranscriptionLanguageError, language_instruction, language_mismatch,
+    NoSpeechDetectedError, TranscriptionLanguageError, language_instruction, language_mismatch,
     language_prompt, language_retry_preserves_content,
 )
 from transcription_models import transcription_arguments
@@ -187,6 +189,49 @@ class PipelineTests(OfflineTests):
         self.client.audio.transcriptions.create.side_effect = respond
         with ThreadPoolExecutor(max_workers=2) as executor:
             self.assertEqual(list(executor.map(self.run_pipeline, ["ko", "en"])), [KO, EN])
+
+    def synthetic_audio(self, name, source):
+        path = self.path.with_name(name)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-t", "90", "-i", source, str(path)], check=True)
+        return path
+
+    def two_chunks(self, first):
+        second = self.path.with_name("speech.wav")
+        second.write_bytes(b"speech placeholder")
+        return [{**self.chunk, "path": str(first)}, {**self.chunk, "index": 1, "path": str(second),
+                                                     "start": 30, "end": 60, "core_start": 30, "core_end": 60}], second
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
+    def test_silent_chunk_skips_asr_instead_of_inventing_glossary_keyword(self):
+        silent = self.synthetic_audio("silence.wav", "anullsrc=r=16000:cl=mono")
+        chunks, second = self.two_chunks(silent)
+        self.client.audio.transcriptions.create.side_effect = (
+            lambda **kw: {"text": "OURS." if kw["file"].name == str(silent) else KO})
+        with patch.object(api, "split_audio_file", return_value=chunks):
+            self.assertEqual(self.run_pipeline(), KO)
+        sent = [c.kwargs["file"].name for c in self.client.audio.transcriptions.create.call_args_list]
+        self.assertEqual(sent, [str(second)])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
+    def test_all_silent_recording_raises_no_speech_without_asr(self):
+        self.chunk["path"] = str(self.synthetic_audio("silence.wav", "anullsrc=r=16000:cl=mono"))
+        with self.assertRaises(NoSpeechDetectedError):
+            self.run_pipeline()
+        self.client.audio.transcriptions.create.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
+    def test_quiet_audio_is_still_sent_to_asr(self):
+        # A 440 Hz tone peaking near -50 dBFS stands in for faint, distant speech.
+        quiet = self.synthetic_audio("quiet.wav", "sine=f=440:r=16000,volume=-32dB")
+        self.assertGreater(api._measure_peak_volume_db(str(quiet)), api.WHISPER_NO_SPEECH_PEAK_DB)
+        self.chunk["path"] = str(quiet)
+        self.client.audio.transcriptions.create.return_value = {"text": KO}
+        self.assertEqual(self.run_pipeline(), KO)
+        self.assertEqual(self.client.audio.transcriptions.create.call_count, 1)
+
+    def test_unmeasurable_chunk_is_sent_to_asr(self):
+        self.assertIsNone(api._measure_peak_volume_db(str(self.path)))
+        self.assertFalse(api._is_silent_audio(str(self.path)))
 
     def test_timestamp_audit_cannot_replace_source_with_english(self):
         self.client.audio.transcriptions.create.return_value = {"text": EN, "segments": []}
