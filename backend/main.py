@@ -33,7 +33,7 @@ from collections import defaultdict, deque
 from privacy_controls import AI_CONSENT_VERSION, AI_PATHS, DELETION_KEY, PrivacyControls, cleanup_account, consent_status
 from transcription_models import DEFAULT_TRANSCRIPTION_MODEL, legacy_available, model_candidates, transcription_arguments
 from transcription_language import (
-    TranscriptionLanguageError, language_instruction, language_mismatch, language_prompt,
+    NoSpeechDetectedError, TranscriptionLanguageError, language_instruction, language_mismatch, language_prompt,
     language_retry_preserves_content, normalize_language,
 )
 from apple_revocation import configured as apple_revocation_configured, revoke_for_deletion
@@ -5748,6 +5748,10 @@ def _get_openai_transcription_model_candidates() -> list[str]:
     return model_candidates(OPENAI_TRANSCRIPTION_MODEL, OPENAI_TRANSCRIPTION_FALLBACK_MODELS)
 
 
+class EmptyTranscriptionResult(RuntimeError):
+    """The ASR model answered but recognised no speech in this audio."""
+
+
 def _extract_transcription_response_text(response) -> str:
     if response is None:
         return ""
@@ -5755,7 +5759,11 @@ def _extract_transcription_response_text(response) -> str:
         return response.strip()
     if isinstance(response, dict):
         return str(response.get("text") or "").strip()
-    return str(getattr(response, "text", "") or response or "").strip()
+    if hasattr(response, "text"):
+        # An SDK object with empty text means no speech was recognised. Never fall back to
+        # str(response): that stores the object's repr ("Transcription(text='', ...)") as a transcript.
+        return str(response.text or "").strip()
+    return str(response or "").strip()
 
 
 def _response_to_mapping(response) -> dict:
@@ -6885,7 +6893,7 @@ def whisper_transcribe(
                     )
                     text = _extract_transcription_response_text(response)
                     if not text:
-                        raise RuntimeError(f"{model_name} returned empty text.")
+                        raise EmptyTranscriptionResult(f"{model_name} returned empty text.")
                     if not language_mismatch(text, language):
                         if language_source and not language_retry_preserves_content(language_source, text, language):
                             raise TranscriptionLanguageError(language, float(chunks[chunk_index].get("start") or 0))
@@ -6934,6 +6942,7 @@ def whisper_transcribe(
 
         best_result: dict = {}
         last_error: Exception | None = None
+        only_empty_failures = True
 
         for attempt in range(WHISPER_CHUNK_MAX_RETRIES):
             use_rapid_hint = attempt > 0
@@ -6952,7 +6961,7 @@ def whisper_transcribe(
                 if chunk_text:
                     best_result = _prefer_retry_transcription(best_result, chunk_result) if best_result else chunk_result
                 else:
-                    raise RuntimeError("Whisper returned empty text.")
+                    raise EmptyTranscriptionResult("Whisper returned empty text.")
 
                 if (
                     (
@@ -6974,6 +6983,8 @@ def whisper_transcribe(
                 raise
             except Exception as exc:
                 last_error = exc
+                if not isinstance(exc, EmptyTranscriptionResult):
+                    only_empty_failures = False
                 if attempt < WHISPER_CHUNK_MAX_RETRIES - 1:
                     wait_time = (2 ** attempt) + random.uniform(0.2, 1.0)
                     print(
@@ -6988,6 +6999,21 @@ def whisper_transcribe(
                     _touch_task_runtime_state(task_id)
 
         best_text = str(best_result.get("text") or "")
+        if not best_text and last_error and only_empty_failures:
+            # Every attempt answered "no speech" (silence, music, a break). Keep the chunk empty
+            # instead of failing a long recording; whisper_transcribe errors if all chunks are empty.
+            print(
+                f"  Chunk {chunk_index+1}/{len(chunks)}: no speech recognized after "
+                f"{WHISPER_CHUNK_MAX_RETRIES} attempts (duration={chunk_duration_sec:.1f}s); kept empty."
+            )
+            return chunk_index, {
+                "text": "",
+                "no_speech": True,
+                "model": "",
+                "timestamp_segments": [],
+                "needs_review": False,
+                "chunk_index": chunk_index,
+            }
         if not best_text and last_error:
             raise RuntimeError(
                 f"Whisper chunk {chunk_index+1}/{len(chunks)} failed after {WHISPER_CHUNK_MAX_RETRIES} attempts: {last_error}"
@@ -7113,6 +7139,9 @@ def whisper_transcribe(
                         chunk_manifest=_chunk_manifest(chunks),
                     )
 
+        if all(result.get("no_speech") for result in all_results):
+            raise NoSpeechDetectedError(language)
+
         _notify_pipeline_progress(
             progress_callback,
             "reviewing_confidence",
@@ -7139,6 +7168,9 @@ def whisper_transcribe(
         if WHISPER_SELECTIVE_RETRY_ENABLED:
             retry_candidates: list[tuple[int, list[str]]] = []
             for index, (chunk, result) in enumerate(zip(chunks, all_results)):
+                if result.get("no_speech"):
+                    chunk["status"] = "no_speech"
+                    continue  # already retried in transcribe_single_chunk
                 reasons = _transcription_retry_reasons(result, chunk, len(chunks))
                 if reasons:
                     retry_candidates.append((index, reasons))
@@ -7146,7 +7178,8 @@ def whisper_transcribe(
                 scheduled = {index for index, _ in retry_candidates}
                 extra_candidates = [
                     (index, hits) for index, hits in retrieval_hits.items()
-                    if index not in scheduled and any(hit.suspect for hit in hits)
+                    if index not in scheduled and not all_results[index].get("no_speech")
+                    and any(hit.suspect for hit in hits)
                 ]
                 extra_candidates.sort(key=lambda item: -max(hit.score for hit in item[1] if hit.suspect))
                 extra_budget = min(TERMINOLOGY_RAG_MAX_EXTRA_RETRIES, max(1, math.ceil(len(chunks) * 0.25)))
@@ -7268,6 +7301,8 @@ def whisper_transcribe(
 
         for index, result in enumerate(all_results):
             result_text = str(result.get("text") or "")
+            if result.get("no_speech"):
+                continue
             if not _contains_pathological_repeats(result_text) and not chunks[index].get("boundary_review"):
                 continue
             # Uncertain repetition needs listening, not destructive text cleanup.
@@ -7490,7 +7525,7 @@ def _is_gemini_service_error(error: Exception | BaseException | None) -> bool:
 
 
 def _sanitize_transcription_error(error: Exception | BaseException | str | None) -> str:
-    if isinstance(error, TranscriptionLanguageError):
+    if isinstance(error, (TranscriptionLanguageError, NoSpeechDetectedError)):
         return str(error)
     if isinstance(error, BaseException):
         if _is_openai_insufficient_quota_error(error):
@@ -7993,7 +8028,7 @@ def _process_transcription_sync(
                 )
                 _log_stage_memory(task_id, "after_postprocess")
             except Exception as whisper_error:
-                if isinstance(whisper_error, TranscriptionLanguageError):
+                if isinstance(whisper_error, (TranscriptionLanguageError, NoSpeechDetectedError)):
                     raise
                 allow_gemini_fallback = WHISPER_FALLBACK_TO_GEMINI_ON_ERROR and (
                     GEMINI_ONLY_FALLBACK_MAX_AUDIO_SECONDS <= 0

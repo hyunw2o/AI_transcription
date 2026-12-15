@@ -254,6 +254,10 @@ def join_owned_chunks(chunks: list[dict], results: list[dict], *, expected_durat
         if result.get("chunk_index", index) != index:
             raise ValueError("Transcription result belongs to another chunk")
         text = str(result.get("text") or "").strip()
+        if not text and result.get("no_speech"):
+            # Retried and confirmed as silence/no speech; it still owns its audio interval.
+            end = stop
+            continue
         if not text:
             raise ValueError("Empty transcription chunk must be retried")
         parts.append(text)

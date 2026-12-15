@@ -35,6 +35,11 @@ _ERRORS = {
     "en": "After retrying, the transcript still contains sentences outside the selected English language. Conversion was not completed. Check the recording and selected language; no sentences were deleted or translated.",
     "ja": "再認識後も選択した日本語と異なる言語の文が検出されたため、変換を完了していません。音声と選択言語を確認してください。文の削除や翻訳はしていません。",
 }
+_NO_SPEECH_ERRORS = {
+    "ko": "녹음에서 말소리를 인식하지 못해 변환을 완료하지 않았습니다. 소리가 녹음되었는지, 너무 작거나 잡음만 있지 않은지 확인해 주세요.",
+    "en": "No speech was recognized in the recording, so conversion was not completed. Check that the audio was recorded and is not silent or only noise.",
+    "ja": "録音から音声を認識できなかったため、変換を完了していません。録音されているか、無音や雑音だけでないか確認してください。",
+}
 _ENGLISH_GRAMMAR = frozenset("the a an is are was were we you it this that to of and for in will have".split())
 
 
@@ -54,6 +59,14 @@ class TranscriptionLanguageError(RuntimeError):
             seconds = max(0, int(start_seconds))
             position = f" [{seconds // 60:02d}:{seconds % 60:02d}]"
         super().__init__(_ERRORS[self.language] + position)
+
+
+class NoSpeechDetectedError(RuntimeError):
+    """The whole recording produced no speech. Not retried with Gemini-only: it would invent text."""
+
+    def __init__(self, language: str):
+        self.language = normalize_language(language)
+        super().__init__(_NO_SPEECH_ERRORS[self.language])
 
 
 def language_instruction(language: str) -> str:
